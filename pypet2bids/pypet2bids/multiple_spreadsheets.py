@@ -1,6 +1,7 @@
+import copy
 from json_maj.main import JsonMAJ
 import pathlib
-import numpy
+import pandas
 import typing
 import os
 import argparse
@@ -35,7 +36,8 @@ def read_multi_subject_spreadsheets(
         just like the first spreadsheet. e.g. TimeZero=12:12:12, SpecificRadioactivity=3
     :type kwargs: string or dict
     :return: dictionary of subject data extracted from each spreadsheet along with any additional
-        kwargs supplied
+        kwargs supplied, the keys are the subject ids, followed by the session ids if there are any,
+        e.g. sub-01 or sub-01_ses-01
     :rtype: dict
 
     Anthony Galassi
@@ -108,25 +110,34 @@ def read_multi_subject_spreadsheets(
 
         # collect all subject id's
         subject_metadata = {}
-        for subject in multiple_subject_metadata.get(subject_column, None):
-            subject_row = helper_functions.get_coordinates_containing(
-                subject, multiple_subject_metadata, single=True
-            )[0]
+        for row, subject in enumerate(multiple_subject_metadata[subject_column]):
             subject_id = helper_functions.collect_bids_part("sub", subject)
             session_id = helper_functions.collect_bids_part("ses", subject)
             if subject_id:
-                subject_metadata[subject_id] = general_metadata
+                # each subject needs its own copy, otherwise its values are replaced by those of the next subjects
+                fields = copy.deepcopy(general_metadata)
                 if session_id:
-                    subject_metadata[subject_id]["session_id"] = session_id
+                    fields["session_id"] = session_id
                 if kwargs:
-                    subject_metadata[subject_id].update(**kwargs)
+                    fields.update(**kwargs)
 
                 subject_data_from_row = helper_functions.transform_row_to_dict(
-                    subject_row, multiple_subject_metadata
+                    row, multiple_subject_metadata
                 )
                 for k, v in subject_data_from_row.items():
-                    if v and k != subject_column and v is not numpy.nan:
-                        subject_metadata[subject_id][k] = v
+                    # the general value is used if the cell is empty
+                    is_empty = pandas.api.types.is_scalar(v) and pandas.isna(v)
+                    if k != subject_column and not is_empty:
+                        fields[k] = v
+
+                key = subject_id
+                if fields.get("session_id", None):
+                    key += f"_{fields['session_id']}"
+                if key in subject_metadata:
+                    raise ValueError(
+                        f"{key} is present in several rows of {multiple_subject_spreadsheet}"
+                    )
+                subject_metadata[key] = fields
 
         return subject_metadata
 
@@ -152,7 +163,8 @@ def write_multi_subject_spreadsheets(
     Writes out a dictionary of subjects to a series of json files, if files exist updates
     them with new values obtained from spreadsheets.
 
-    :param subjects: subject dictionary with subject id as primary keys and all bids fields as values
+    :param subjects: subject dictionary with subject id (and session id if there is one) as primary keys and all
+        bids fields as values, see read_multi_subject_spreadsheets
     :type subjects: dict
     :param output_path: path to write out files to, very much required
     :type output_path: str or pathlib.Path object
@@ -164,33 +176,19 @@ def write_multi_subject_spreadsheets(
     :return: None
     :rtype: None
     """
-    if create_bids_tree:
-        for subject, fields in subjects.items():
-            json_out_path = os.path.join(output_path, f"{subject}")
-            if fields.get("session_id", None):
-                json_out_file_name = (
-                    subject + "_" + f"{fields.get('session_id')}_pet.json"
-                )
-                json_out_path = os.path.join(
-                    json_out_path, fields.get("session_id"), "pet"
-                )
-            else:
-                json_out_file_name = subject + "_pet.json"
-                json_out_path = os.path.join(json_out_path, "pet")
-            pathlib.Path(json_out_path).mkdir(parents=True, exist_ok=True)
-            json_out_file_name = os.path.join(json_out_path, json_out_file_name)
-            json_out = JsonMAJ(
-                json_path=json_out_file_name, update_values=fields
-            ).update()
-    else:
-        for subject, fields in subjects.items():
-            json_out_path = os.path.join(output_path, f"{subject}")
-            if fields.get("session_id", None):
-                json_out_path += f"{fields.get('session_id')}_pet.json"
-            else:
-                json_out_path += "_pet.json"
+    for key, fields in subjects.items():
+        # there is a key for each session of a subject, see read_multi_subject_spreadsheets
+        entities = [key.split("_")[0]]
+        if fields.get("session_id", None):
+            entities.append(str(fields["session_id"]))
 
-            json_out = JsonMAJ(json_path=json_out_path, update_values=fields).update()
+        json_out_path = pathlib.Path(output_path)
+        if create_bids_tree:
+            json_out_path = json_out_path.joinpath(*entities, "pet")
+            json_out_path.mkdir(parents=True, exist_ok=True)
+        json_out_path = json_out_path / ("_".join(entities) + "_pet.json")
+
+        JsonMAJ(json_path=str(json_out_path), update_values=fields).update()
 
 
 def cli():
