@@ -13,7 +13,7 @@ import argparse
 import pydicom
 import datetime
 from typing import Union
-from pandas import Timestamp
+from pandas import DataFrame, Timestamp
 
 try:
     import helper_functions
@@ -76,10 +76,13 @@ def check_json(
 
     # check for default argument for dictionary of items to check
     if items_to_check is None:
-        items_to_check = metadata_dictionaries["PET_metadata"]
-        # remove blood tsv data from items to check
-        if items_to_check.get("blood_recording_fields", None):
-            items_to_check.pop("blood_recording_fields")
+        # remove blood tsv data from items to check, without modifying PET_metadata as it's needed to read
+        # the blood data of the next images
+        items_to_check = {
+            level: fields
+            for level, fields in metadata_dictionaries["PET_metadata"].items()
+            if level != "blood_recording_fields"
+        }
 
     # open the json
     with open(path_to_json, "r") as in_file:
@@ -885,17 +888,28 @@ def get_metadata_from_spreadsheet(
         pet_spreadsheets = [
             spreadsheet for spreadsheet in spreadsheets if is_pet.pet_file(spreadsheet)
         ]
-        spread_sheet_values = {}
+        blood_tables = []
 
         for pet_spreadsheet in pet_spreadsheets:
-            spreadsheet_values.update(
-                helper_functions.single_spreadsheet_reader(
-                    path_to_spreadsheet=pet_spreadsheet,
-                    dicom_metadata=image_header_dict,
-                    warn_missing=warn_missing,
-                    **additional_arguments,
-                )
+            new_values = helper_functions.single_spreadsheet_reader(
+                path_to_spreadsheet=pet_spreadsheet,
+                dicom_metadata=image_header_dict,
+                warn_missing=warn_missing,
+                **additional_arguments,
             )
+            spreadsheet_values.update(new_values)
+            blood_table = {
+                column: new_values[column]
+                for column in helper_functions.blood_tsv_columns
+                if column in new_values and column not in additional_arguments
+            }
+            if blood_table:
+                blood_tables.append(DataFrame(blood_table))
+
+        # the samples of each spreadsheet may have been collected at different times
+        if sum("time" in table for table in blood_tables) > 1:
+            blood = helper_functions.combine_blood_tables(blood_tables)
+            spreadsheet_values.update({c: blood[c].to_list() for c in blood})
 
         # remove any dates from the spreadsheet time values
     for key, value in spreadsheet_values.items():
@@ -943,12 +957,6 @@ def get_metadata_from_spreadsheet(
                 spreadsheet_values[key] = parsed_time.strftime("%H:%M:%S")
 
     # check for any blood (tsv) data or otherwise in the given spreadsheet values
-    blood_tsv_columns = [
-        "time",
-        "plasma_radioactivity",
-        "metabolite_parent_fraction",
-        "whole_blood_radioactivity",
-    ]
     blood_json_columns = [
         "PlasmaAvail",
         "WholeBloodAvail",
@@ -959,7 +967,7 @@ def get_metadata_from_spreadsheet(
     ]
 
     # check for existing tsv columns
-    for column in blood_tsv_columns:
+    for column in helper_functions.blood_tsv_columns:
         try:
             values = spreadsheet_values[column]
             spreadsheet_metadata["blood_tsv"][column] = values
@@ -968,27 +976,15 @@ def get_metadata_from_spreadsheet(
         except KeyError:
             pass
 
-    # even out the values in the blood tsv columns if they're different lengths by appending zeros to the end
-    # of each column/list
-    # determine the longest column
-    column_lengths = [
-        len(column) for column in spreadsheet_metadata["blood_tsv"].values()
-    ]
-
-    try:
-        longest_column = max(column_lengths)
-    except ValueError:
-        # columns are all the same length or there are no columns
-        longest_column = None
-    if longest_column:
-        # iterate over each column, determine how many zeros to append to the end of each column
-        for column in spreadsheet_metadata["blood_tsv"].keys():
-            zeros_to_append = longest_column - len(
-                spreadsheet_metadata["blood_tsv"][column]
-            )
-            spreadsheet_metadata["blood_tsv"][column] += [0] * zeros_to_append
-    
-    
+    # columns read from a spreadsheet have the same length, but those supplied by the user may not
+    column_lengths = {
+        column: len(values)
+        for column, values in spreadsheet_metadata["blood_tsv"].items()
+    }
+    if len(set(column_lengths.values())) > 1:
+        raise ValueError(
+            f"Blood data columns must have the same length, got {column_lengths}"
+        )
 
     # check for existing blood json values
     for column in blood_json_columns:

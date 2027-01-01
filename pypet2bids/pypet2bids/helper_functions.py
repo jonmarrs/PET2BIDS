@@ -90,6 +90,75 @@ def logger(name):
         return logger
 
 
+# columns of a _blood.tsv file, each row is a sample
+blood_tsv_columns = [
+    "time",
+    "plasma_radioactivity",
+    "metabolite_parent_fraction",
+    "whole_blood_radioactivity",
+]
+
+
+def combine_blood_tables(tables: list) -> pandas.DataFrame:
+    """
+    Combines tables of blood samples that were collected at different times, e.g. plasma and metabolites, by
+    matching the values of their time columns. Values that were not measured are left empty (nan). If a
+    measurement is present in several tables, the last one is used.
+    :param tables: list of pandas.DataFrame, with columns from blood_tsv_columns
+    :type tables: list
+    :return: a single table, sorted by time
+    :rtype: pandas.DataFrame
+    """
+    for table in tables:
+        if "time" not in table or table["time"].isna().any():
+            raise ValueError(
+                "Blood data was found in several sheets or files with different time columns, unable to combine "
+                f"{list(table.columns)} with the others as some of its values don't have a time."
+            )
+
+    combined = tables[0].reset_index(drop=True)
+    for table in tables[1:]:
+        table = table.reset_index(drop=True)
+        replaced = [c for c in table if c in combined and c != "time"]
+        combined = combined.drop(columns=replaced)
+        if combined["time"].to_list() == table["time"].to_list():
+            combined = combined.join(table.drop(columns="time"))
+        else:
+            # raises an error if a table contains the same time twice, its rows can't be matched
+            combined = combined.merge(
+                table, on="time", how="outer", sort=True, validate="one_to_one"
+            )
+    return combined[combined.drop(columns="time").notna().any(axis=1)]
+
+
+def combine_sheets(sheets: list) -> pandas.DataFrame:
+    """
+    Combines the columns of several sheets into a single dataframe, without dropping rows if the sheets have
+    different lengths. If a column is present in several sheets the last one is used, except for the blood
+    samples if several sheets have a time column, see combine_blood_tables.
+    :param sheets: list of pandas.DataFrame
+    :type sheets: list
+    :return: a single dataframe
+    :rtype: pandas.DataFrame
+    """
+    if sum("time" in sheet for sheet in sheets) > 1:
+        tables = [
+            sheet[[c for c in blood_tsv_columns if c in sheet]] for sheet in sheets
+        ]
+        blood = combine_blood_tables(
+            [t.dropna(how="all") for t in tables if len(t.columns)]
+        )
+        sheets = [sheet.drop(columns=t.columns) for sheet, t in zip(sheets, tables)]
+        sheets.append(blood.reset_index(drop=True))
+
+    combined = pandas.DataFrame()
+    for sheet in sheets:
+        combined = combined.reindex(combined.index.union(sheet.index))
+        for column in sheet.columns:
+            combined[column] = sheet[column]
+    return combined
+
+
 def flatten_series(series):
     """
     This function retrieves either a list or a single value from a pandas series object thus converting a complex
@@ -169,6 +238,11 @@ def check_read_spreadsheet(
     dicom_metadata = dicom_metadata or {}
     log = logging.getLogger("pypet2bids")
 
+    # rows containing blood samples, all of the blood columns must keep the same rows so that each value stays
+    # with its time, even if some of the values (e.g. metabolites) were not measured at each time
+    blood_columns = [column for column in blood_tsv_columns if column in read_sheet]
+    blood_rows = read_sheet[blood_columns].notna().any(axis=1)
+
     # collect mandatory fields
     for field_level in pet2bids_metadata.keys():
         for field in pet2bids_metadata[field_level]:
@@ -179,7 +253,10 @@ def check_read_spreadsheet(
                         f"Spreadsheet {path_to_spreadsheet} contains empty column {field}, "
                         "provide values or remove column to proceed"
                     )
-                spreadsheet_metadata[field] = flatten_series(series)
+                if field in blood_columns:
+                    spreadsheet_metadata[field] = series[blood_rows].to_list()
+                else:
+                    spreadsheet_metadata[field] = flatten_series(series)
             elif (
                 warn_missing
                 and field_level == "mandatory"
@@ -458,18 +535,8 @@ def open_meta_data(
                 separator = ","
             metadata_dataframe = use_me_to_read(metadata_path, sep=separator)
         else:
+            # there may be multiple sheets in this input file
             metadata_dataframe = use_me_to_read(metadata_path, sheet_name=None)
-            # check to see if there are multiple sheets in this input file
-            multiple_sheets = pandas.ExcelFile(metadata_path).sheet_names
-            first_sheet = multiple_sheets.pop(0)
-            if len(multiple_sheets) >= 1:
-                for index, sheet_name in enumerate(multiple_sheets):
-                    for column in metadata_dataframe[sheet_name].columns:
-                        metadata_dataframe[first_sheet][column] = metadata_dataframe[
-                            sheet_name
-                        ][column]
-
-            metadata_dataframe = metadata_dataframe[first_sheet]
 
     except (IOError, ValueError) as err:
         try:
@@ -481,6 +548,9 @@ def open_meta_data(
                 f"Tried falling back to reading {metadata_path} with pandas.read_csv, still unable to parse"
             )
             raise err(f"Problem opening {metadata_path}")
+
+    if isinstance(metadata_dataframe, dict):
+        metadata_dataframe = combine_sheets(list(metadata_dataframe.values()))
 
     return metadata_dataframe
 

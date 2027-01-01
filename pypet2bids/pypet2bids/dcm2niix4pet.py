@@ -1135,6 +1135,7 @@ class Dcm2niix4PET:
                 blood_tsv_data.to_csv(
                     join(self.destination_folder, blood_file_name + ".tsv"),
                     sep="\t",
+                    na_rep="n/a",
                     index=False,
                 )
 
