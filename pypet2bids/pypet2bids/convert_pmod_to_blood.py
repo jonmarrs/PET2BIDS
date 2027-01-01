@@ -16,7 +16,6 @@ import textwrap
 
 import numpy
 import pandas
-import pandas as pd
 import argparse
 import warnings
 import re
@@ -259,7 +258,7 @@ class PmodToBlood:
         for key, value in self.kwargs.items():
             self.kwargs[key] = type_cast_cli_input(value)
 
-        self.units = None
+        self.units = {}  # units of the radioactivity in each input file
         self.engine = engine
 
         # if given an output name run with that, otherwise we construct a name from the parent path the .bld files were
@@ -474,7 +473,7 @@ class PmodToBlood:
             # case 1 whole blood time == plasma time && parent fraction time exists
             if (
                 len(wp["whole_blood_activity"]) == len(wp["plasma_activity"])
-                and parent_fraction
+                and not parent_fraction.empty
             ):
                 # get ready for duplicates
                 for key in wp.keys():
@@ -482,10 +481,11 @@ class PmodToBlood:
                         duplicates[key] = []
 
                 for activity_series in duplicates.keys():
+                    times = wp[activity_series]["time"]
                     for pf_time in parent_fraction.get("time", []):
-                        for activity_time in wp.get(key).get("time", []):
-                            if numpy.isclose(pf_time, activity_time, atol=self.atol):
-                                duplicates[activity_series].append(activity_time)
+                        closest = self.find_closest_time(pf_time, times)
+                        if closest is not None:
+                            duplicates[activity_series].append(times[closest])
 
             # case 2 whole blood time > plasma time && parent fraction time exists
             elif (
@@ -497,35 +497,31 @@ class PmodToBlood:
                     if self.data_collection.get(key) == "automatic":
                         duplicates[key] = []
 
-                if len(wp["plasma_activity"]) == (len(parent_fraction) - 1):
-                    if (
-                        parent_fraction["time"][0]
-                        == wp["whole_blood_activity"]["time"][0]
-                        and parent_fraction["time"][0] == 0
-                    ):
-                        if self.multiply_plasma:
-                            wp["plasma_activity"].loc[-1] = [0, 1]
-                        else:
-                            wp["plasma_activity"].loc[-1] = [0, 0]
-
-                        wp["plasma_activity"].index = wp["plasma_activity"].index + 1
-                        wp["plasma_activity"] = (
-                            wp["plasma_activity"]
-                            .sort_values("time")
-                            .reset_index(drop=True)
-                        )
-                        self.blood_series["plasma_activity"] = wp["plasma_activity"]
+                # plasma is often not measured at time 0, unlike the parent fraction and the whole blood
+                if (
+                    "plasma_activity" in self.blood_series
+                    and len(wp["plasma_activity"]) == (len(parent_fraction) - 1)
+                    and parent_fraction["time"][0] == 0
+                    and wp["whole_blood_activity"]["time"][0] == 0
+                    and 0 not in wp["plasma_activity"]["time"].values
+                ):
+                    if self.multiply_plasma:
+                        wp["plasma_activity"].loc[-1] = [0, 1]
                     else:
-                        raise Exception(
-                            f"Parent fraction and plasma times do not match, we cannot figure out which "
-                            f"time points to extract in whole blood."
-                        )
+                        wp["plasma_activity"].loc[-1] = [0, 0]
+
+                    wp["plasma_activity"].index = wp["plasma_activity"].index + 1
+                    wp["plasma_activity"] = (
+                        wp["plasma_activity"].sort_values("time").reset_index(drop=True)
+                    )
+                    self.blood_series["plasma_activity"] = wp["plasma_activity"]
 
                 for activity_series in duplicates.keys():
+                    times = wp[activity_series]["time"]
                     for pf_time in parent_fraction.get("time", []):
-                        for df_time in wp.get(key).get("time", []):
-                            if numpy.isclose(pf_time, df_time, atol=self.atol):
-                                duplicates[activity_series].append(df_time)
+                        closest = self.find_closest_time(pf_time, times)
+                        if closest is not None:
+                            duplicates[activity_series].append(times[closest])
 
             # end else w/ no duplicates
             else:
@@ -553,12 +549,12 @@ class PmodToBlood:
                     )
 
                     for time in duplicate_times:
-                        index = helper_functions.get_coordinates_containing(
-                            time, self.blood_series[activity_series], exact=False
-                        )
+                        # only the time column is searched, the radioactivity can have the same value as a time
+                        times = self.blood_series[activity_series]["time"]
+                        index = times.index[times == time]
 
-                        if index:
-                            row = index[0][0]
+                        if len(index) > 0:
+                            row = index[0]
 
                             dropped_row = helper_functions.drop_row(
                                 self.blood_series[activity_series], row
@@ -575,61 +571,85 @@ class PmodToBlood:
                 self.manually_sampled.append({"name": new_string})
                 self.data_collection[new_string] = "manual"
 
-                if len(self.blood_series[new_string]) == (len(parent_fraction) - 1):
-                    if (
-                        self.blood_series["parent_fraction"]["time"][0]
-                        != self.blood_series[new_string]["time"][0]
-                        and parent_fraction["time"][0] == 0
-                    ):
-                        self.blood_series[new_string].loc[-1] = [0, 0]
-                        self.blood_series[new_string].index = (
-                            self.blood_series[new_string].index + 1
-                        )
-                        self.blood_series[new_string] = (
-                            self.blood_series[new_string]
-                            .sort_values("time")
-                            .reset_index(drop=True)
-                        )
-
-                    else:
-                        raise Exception(
-                            f"Parent fraction and plasma times do not match, we cannot figure out which "
-                            f"time points to extract in whole blood."
-                        )
-
         # if provided with the plasma ratio we multiply the whole blood by it, math time
         if self.multiply_plasma:
-            # get our plasma activity, we get the manually popped if it exists
-            pa = self.blood_series.get(
-                "plasma_activity_manually_popped", self.blood_series["plasma_activity"]
+            # the ratio of each sample is multiplied by the whole blood radioactivity measured at the same time, which
+            # is in the manually popped data if the whole blood was auto-sampled
+            whole_blood = pandas.concat(
+                [
+                    self.blood_series[name]
+                    for name in (
+                        "whole_blood_activity_manually_popped",
+                        "whole_blood_activity",
+                    )
+                    if name in self.blood_series
+                ],
+                ignore_index=True,
             )
-
-            if (
-                self.blood_series.get(
-                    "whole_blood_activity_manually_popped", pandas.DataFrame()
-                ).shape[0]
-                != 0
-            ):
-                wba = self.blood_series["whole_blood_activity_manually_popped"]
-                new_plasma = (
-                    wba["whole_blood_radioactivity"]
-                    * self.blood_series["plasma_activity"]["plasma_radioactivity"]
+            for name in ("plasma_activity_manually_popped", "plasma_activity"):
+                if name not in self.blood_series:
+                    continue
+                whole_blood_radioactivity = []
+                for time in self.blood_series[name]["time"]:
+                    closest = self.find_closest_time(time, whole_blood["time"])
+                    if closest is None:
+                        raise Exception(
+                            f"No whole blood sample was found at {time} seconds, unable to convert the plasma to "
+                            f"whole blood ratio at this time into plasma radioactivity."
+                        )
+                    whole_blood_radioactivity.append(
+                        whole_blood["whole_blood_radioactivity"][closest]
+                    )
+                self.blood_series[name]["plasma_radioactivity"] *= (
+                    whole_blood_radioactivity
                 )
 
-                temp = pandas.DataFrame(
-                    {
-                        "time": self.blood_series["plasma_activity"]["time"],
-                        "plasma_radioactivity": new_plasma,
-                    }
-                )
+    def find_closest_time(self, time: float, times: pandas.Series):
+        """
+        Finds the sample collected at a given time, with a small tolerance (self.atol) as the times are often converted
+        from rounded minutes.
 
-                self.blood_series["plasma_activity"] = temp
+        :param time: the time to search for, in seconds
+        :type time: float
+        :param times: the times of the samples, in seconds
+        :type times: pandas.Series
+        :return: the index of the closest time, None if there is no sample at this time
+        """
+        close = times[numpy.isclose(times, time, atol=self.atol)]
+        return None if close.empty else (close - time).abs().idxmin()
 
-            else:
-                self.blood_series["plasma_activity"] = (
-                    self.blood_series["plasma_activity"]
-                    * self.blood_series["whole_blood"]
-                )
+    def combine_blood_series(self, names: list) -> pandas.DataFrame:
+        """
+        Combines blood data in a single dataframe by matching the times of the samples, as each input file can have
+        its own sampling times. Values that weren't measured at a given time are left empty.
+
+        :param names: the names of the blood_series to combine
+        :type names: list
+        :return: the combined data
+        :rtype: pandas.DataFrame
+        """
+        combined = self.blood_series[names[0]].reset_index(drop=True)
+        for name in names[1:]:
+            series = self.blood_series[name].reset_index(drop=True)
+            series = series[["time", *series.columns.difference(combined.columns)]]
+
+            if combined["time"].equals(series["time"]):
+                combined = combined.join(series.drop(columns="time"))
+                continue
+
+            times = []
+            for time in series["time"]:
+                closest = self.find_closest_time(time, combined["time"])
+                times.append(time if closest is None else combined["time"][closest])
+            # raises an error if a time is repeated, as there is no way to know which samples go together
+            combined = combined.merge(
+                series.assign(time=times),
+                on="time",
+                how="outer",
+                sort=True,
+                validate="one_to_one",
+            )
+        return combined
 
     def scale_time_rename_columns(self):
         """
@@ -715,7 +735,7 @@ class PmodToBlood:
                     )
 
                 if extracted_units:
-                    self.units = extracted_units.group(1)
+                    self.units[name] = extracted_units.group(1)
                 else:
                     raise Exception(
                         "Unable to determine radioactivity entries from .bld column name. Column name/units must be in "
@@ -790,31 +810,16 @@ class PmodToBlood:
             manual_path = join(self.output_path, "recording-manual_blood.tsv")
             automatic_path = join(self.output_path, "recording-automatic_blood.tsv")
 
-        # first combine autosampled data
-        if self.auto_sampled:
-            first_auto_sampled = self.blood_series[self.auto_sampled.pop()["name"]]
-            for remaining_auto in self.auto_sampled:
-                remaining_auto = self.blood_series[remaining_auto["name"]]
-                column_difference = remaining_auto.columns.difference(
-                    first_auto_sampled.columns
+        for sampled, path in (
+            (self.auto_sampled, automatic_path),
+            (self.manually_sampled, manual_path),
+        ):
+            if sampled:
+                # the columns of the last series are the first ones in the output
+                names = [each["name"] for each in sampled[-1:] + sampled[:-1]]
+                self.combine_blood_series(names).to_csv(
+                    path, sep="\t", index=False, na_rep="n/a"
                 )
-                for column in list(column_difference):
-                    first_auto_sampled[column] = remaining_auto[column]
-            first_auto_sampled.to_csv(automatic_path, sep="\t", index=False)
-
-        # combine any additional manually sampled dataframes
-        if self.manually_sampled:
-            first_manually_sampled = self.blood_series[
-                self.manually_sampled.pop()["name"]
-            ]
-            for remaining_manual in self.manually_sampled:
-                remaining_manual = self.blood_series[remaining_manual["name"]]
-                column_difference = remaining_manual.columns.difference(
-                    first_manually_sampled.columns
-                )
-                for column in list(column_difference):
-                    first_manually_sampled[column] = remaining_manual[column]
-            first_manually_sampled.to_csv(manual_path, sep="\t", index=False)
 
     def write_out_jsons(self):
         """
@@ -832,13 +837,13 @@ class PmodToBlood:
             file_path = join(self.output_path, "blood.json")
 
         side_car_template = {
-            "Time": {
+            "time": {
                 "Description": "Time in relation to time zero defined by the _pet.json",
                 "Units": "s",
             },
             "whole_blood_radioactivity": {
                 "Description": "Radioactivity in whole blood samples.",
-                "Units": self.units,
+                "Units": self.units.get("whole_blood_activity"),
             },
             "metabolite_parent_fraction": {
                 "Description": "Parent fraction of the radiotracer",
@@ -846,44 +851,42 @@ class PmodToBlood:
             },
         }
 
-        if self.kwargs.get("MetaboliteMethod", None):
-            side_car_template["MetaboliteMethod"] = (
-                self.kwargs.get("MetaboliteMethod"),
-            )
-        elif self.kwargs.get("MetaboliteRecoveryCorrectionApplied", None):
-            side_car_template["MetaboliteRecoveryCorrectionApplied"] = self.kwargs.get(
-                "MetaboliteRecoveryCorrectionApplied"
-            )
-        elif self.kwargs.get("DispersionCorrected", None):
-            side_car_template["DispersionCorrected"] = self.kwargs.get(
-                "DispersionCorrected"
-            )
+        for field in (
+            "MetaboliteMethod",
+            "MetaboliteRecoveryCorrectionApplied",
+            "DispersionCorrected",
+        ):
+            if self.kwargs.get(field, None) is not None:
+                side_car_template[field] = self.kwargs[field]
 
-        side_car_template["MetaboliteAvail"] = True
+        side_car_template["WholeBloodAvail"] = (
+            "whole_blood_activity" in self.blood_series
+        )
+        side_car_template["MetaboliteAvail"] = "parent_fraction" in self.blood_series
+        side_car_template["PlasmaAvail"] = "plasma_activity" in self.blood_series
 
-        if self.kwargs.get("MetaboliteMethod", None):
-            side_car_template["MetaboliteMethod"] = self.kwargs.get("MetaboliteMethod")
-        else:
+        if not side_car_template["MetaboliteAvail"]:
+            side_car_template.pop("metabolite_parent_fraction")
+        elif "MetaboliteMethod" not in side_car_template:
             warnings.warn(
                 "Parent fraction is available, but MetaboliteMethod is not specified, which is not BIDS "
                 "compliant."
             )
 
-        if self.kwargs.get("DispersionCorrected"):
-            side_car_template["DispersionCorrected"] = self.kwargs.get(
-                "DispersionCorrected"
-            )
-        else:
+        if "DispersionCorrected" not in side_car_template:
             warnings.warn(
-                "Parent fraction is available, but there is no information if DispersionCorrected was"
-                + "applied, which is not BIDS compliant"
+                "There is no information if DispersionCorrected was applied, which is not BIDS compliant"
             )
 
-        if self.blood_series.get("plasma_activity", None) is type(pd.DataFrame):
-            side_car_template["PlasmaAvail"] = True
+        if side_car_template["PlasmaAvail"]:
             side_car_template["plasma_radioactivity"] = {
                 "Description": "Radioactivity in plasma samples",
-                "Units": self.units,
+                # a ratio was multiplied by the whole blood radioactivity
+                "Units": self.units.get(
+                    "whole_blood_activity"
+                    if self.multiply_plasma
+                    else "plasma_activity"
+                ),
             }
 
         with open(file_path, "w") as out_json:
